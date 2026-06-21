@@ -1,0 +1,64 @@
+name: "CodeQL Security Analysis"
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ main ]  # Only run on PRs to main, not develop
+  schedule:
+    - cron: '34 3 * * 1'  # Weekly on Monday at 3:34 AM
+
+jobs:
+  analyze:
+    name: Analyze C++
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v5
+
+    - name: Install Linux dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libasound2-dev \
+          libx11-dev \
+          libxcomposite-dev \
+          libxcursor-dev \
+          libxinerama-dev \
+          libxrandr-dev \
+          libfreetype6-dev \
+          libfontconfig1-dev \
+          libgl1-mesa-dev \
+          libxext-dev
+
+    - name: Cache JUCE
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/.juce_cache
+        key: ${{ runner.os }}-juce-8.0.10-${{ hashFiles('CMakeLists.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-juce-8.0.10-
+          ${{ runner.os }}-juce-
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@v4
+      with:
+        languages: c-cpp
+        build-mode: manual
+
+    - name: Build C++ for CodeQL
+      run: |
+        FETCHCACHE="${GITHUB_WORKSPACE}/.juce_cache"
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_BASE_DIR="${FETCHCACHE}"
+        cmake --build build --config Release
+
+    - name: Perform CodeQL Analysis
+      uses: github/codeql-action/analyze@v4
+      with:
+        category: "/language:c-cpp"

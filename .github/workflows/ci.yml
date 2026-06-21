@@ -1,0 +1,276 @@
+name: CI Build
+
+on:
+  pull_request:
+    branches: [ main, develop, develop-windows, develop-macos, develop-linux ]
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  lint:
+    name: Lint Documentation
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        fetch-depth: 0
+        submodules: 'recursive'
+        lfs: true
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v6
+      with:
+        node-version: '20'
+        cache: 'npm'
+    
+    - name: Install dependencies
+      run: npm install
+    
+    - name: Run markdown linting
+      run: npm test
+
+  build:
+    name: Build (${{ matrix.os }}, ${{ matrix.build_type }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu Debug - runs on develop, develop-linux, and main
+          - os: ubuntu-latest
+            build_type: Debug
+            run_on_develop: true
+            run_on_develop_windows: false
+            run_on_develop_macos: false
+            run_on_develop_linux: true
+            cmake_preset: default
+            cmake_build_preset: default
+            build_dir: build/default
+          # Windows Release - runs on develop, develop-windows, and main
+          - os: windows-latest
+            build_type: Release
+            run_on_develop: true
+            run_on_develop_windows: true
+            run_on_develop_macos: false
+            run_on_develop_linux: false
+            cmake_preset: vs2022
+            cmake_build_preset: vs2022-release
+            build_dir: build/vs2022
+          # Ubuntu Release - runs on main and develop-linux
+          - os: ubuntu-latest
+            build_type: Release
+            run_on_develop: false
+            run_on_develop_windows: false
+            run_on_develop_macos: false
+            run_on_develop_linux: true
+            cmake_preset: release
+            cmake_build_preset: release
+            build_dir: build/release
+          # macOS Release - runs on main and develop-macos
+          - os: macos-latest
+            build_type: Release
+            run_on_develop: false
+            run_on_develop_windows: false
+            run_on_develop_macos: true
+            run_on_develop_linux: false
+            cmake_preset: release # This is not used for macOS configure, but good for consistency
+            cmake_build_preset: release # This is not used for macOS build, but good for consistency
+            build_dir: build/release
+
+    steps:
+    # Skip this job based on target branch and job configuration
+    - name: Check if job should run
+      id: should_run
+      run: |
+        BASE_REF="${{ github.base_ref }}"
+        if [ -n "$BASE_REF" ] && [ "$BASE_REF" = "develop" ] && [ "${{ matrix.run_on_develop }}" = "false" ]; then
+          echo "Skipping job: PR to develop, job marked for main only"
+          echo "skip=true" >> $GITHUB_OUTPUT
+        elif [ -n "$BASE_REF" ] && [ "$BASE_REF" = "develop-windows" ] && [ "${{ matrix.run_on_develop_windows }}" = "false" ]; then
+          echo "Skipping job: PR to develop-windows, job not marked for Windows-only builds"
+          echo "skip=true" >> $GITHUB_OUTPUT
+        elif [ -n "$BASE_REF" ] && [ "$BASE_REF" = "develop-macos" ] && [ "${{ matrix.run_on_develop_macos }}" = "false" ]; then
+          echo "Skipping job: PR to develop-macos, job not marked for macOS-only builds"
+          echo "skip=true" >> $GITHUB_OUTPUT
+        elif [ -n "$BASE_REF" ] && [ "$BASE_REF" = "develop-linux" ] && [ "${{ matrix.run_on_develop_linux }}" = "false" ]; then
+          echo "Skipping job: PR to develop-linux, job not marked for Linux-only builds"
+          echo "skip=true" >> $GITHUB_OUTPUT
+        else
+          echo "Running job"
+          echo "skip=false" >> $GITHUB_OUTPUT
+        fi
+      shell: bash
+
+    - uses: actions/checkout@v5
+      if: steps.should_run.outputs.skip != 'true'
+      with:
+        fetch-depth: 0
+        submodules: 'recursive'
+        lfs: true
+
+    - name: Install Linux dependencies
+      if: steps.should_run.outputs.skip != 'true' && runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libasound2-dev \
+          libx11-dev \
+          libxcomposite-dev \
+          libxcursor-dev \
+          libxinerama-dev \
+          libxrandr-dev \
+          libfreetype6-dev \
+          libfontconfig1-dev \
+          libgl1-mesa-dev \
+          libxext-dev \
+          libcurl4-openssl-dev \
+          libwebkit2gtk-4.1-dev \
+          pkg-config \
+          build-essential \
+          ccache
+
+    - name: Install macOS ccache
+      if: steps.should_run.outputs.skip != 'true' && runner.os == 'macOS'
+      run: brew install ccache
+
+    - name: Cache JUCE
+      if: steps.should_run.outputs.skip != 'true'
+      uses: actions/cache@v4
+      id: cache-juce
+      with:
+        path: ${{ github.workspace }}/.juce_cache
+        key: ${{ runner.os }}-juce-8.0.10-${{ hashFiles('CMakeLists.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-juce-8.0.10-
+          ${{ runner.os }}-juce-
+      continue-on-error: true
+
+    - name: Setup ccache
+      if: steps.should_run.outputs.skip != 'true'
+      uses: hendrikmuhs/ccache-action@v1.2
+      with:
+        key: ${{ runner.os }}-${{ matrix.build_type }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.h', 'CMakeLists.txt') }}
+        max-size: 500M
+      continue-on-error: true
+
+    - name: Report cache status
+      if: steps.should_run.outputs.skip != 'true'
+      shell: bash
+      run: |
+        if [ "${{ steps.cache-juce.outputs.cache-hit }}" = "true" ]; then
+          echo "JUCE cache hit - using cached dependencies"
+        else
+          echo "JUCE cache miss - will download dependencies"
+        fi
+
+    - name: Ensure build directory exists and is writable on macOS
+      if: steps.should_run.outputs.skip != 'true' && runner.os == 'macOS'
+      run: |
+        BUILD_DIR="${{ github.workspace }}/${{ matrix.build_dir }}"
+        mkdir -p "${BUILD_DIR}"
+        chmod -R 777 "${BUILD_DIR}"
+      shell: bash
+
+    - name: Configure CMake
+      if: steps.should_run.outputs.skip != 'true'
+      shell: bash
+      run: |
+        FETCHCACHE="${{ github.workspace }}/.juce_cache"
+        BUILD_DIR="${{ github.workspace }}/${{ matrix.build_dir }}"
+        PRESET="${{ matrix.cmake_preset }}"
+        
+        # Set up ccache compiler launcher if available
+        CMAKE_CCACHE_ARGS=""
+        if command -v ccache >/dev/null 2>&1; then
+          CMAKE_CCACHE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          echo "ccache configured for compilation caching"
+        fi
+        
+        echo "Computed BUILD_DIR=${BUILD_DIR}"
+        if [[ "${BUILD_DIR}" == "/build"* ]]; then
+          echo "::error::Build dir resolves to root: ${BUILD_DIR}"
+          exit 1
+        fi
+
+        if [ "${{ runner.os }}" = "macOS" ]; then
+          # Use Xcode generator for macOS to ensure proper AU building
+          cmake -S . -B "${BUILD_DIR}" -G "Xcode" \
+            -DFETCHCONTENT_BASE_DIR="${FETCHCACHE}" ${CMAKE_CCACHE_ARGS}
+        else
+          # Use preset for Windows/Linux
+          cmake --preset="${PRESET}" -DFETCHCONTENT_BASE_DIR="${FETCHCACHE}" ${CMAKE_CCACHE_ARGS}
+        fi
+
+    - name: Upload CMake logs on failure
+      if: steps.should_run.outputs.skip != 'true' && failure()
+      uses: actions/upload-artifact@v5
+      with:
+        name: cmake-logs-${{ matrix.os }}-${{ matrix.build_type }}
+        path: |
+          ${{ github.workspace }}/${{ matrix.build_dir }}/CMakeFiles/CMakeError.log
+          ${{ github.workspace }}/${{ matrix.build_dir }}/CMakeFiles/CMakeOutput.log
+        if-no-files-found: ignore
+        retention-days: 7
+        compression-level: 9
+
+    - name: Build
+      if: steps.should_run.outputs.skip != 'true'
+      shell: bash
+      run: |
+        BUILD_DIR="${{ github.workspace }}/${{ matrix.build_dir }}"
+        if [ "${{ runner.os }}" = "macOS" ]; then
+          # Xcode generator requires --config flag
+          cmake --build "${BUILD_DIR}" --config ${{ matrix.build_type }}
+        else
+          # Preset-based build for Windows/Linux
+          cmake --build --preset=${{ matrix.cmake_build_preset }}
+        fi
+        
+        # Show ccache statistics if available
+        if command -v ccache >/dev/null 2>&1; then
+          echo ""
+          echo "=== ccache statistics ==="
+          ccache --show-stats
+        fi
+
+    - name: Validate build artefacts
+      if: steps.should_run.outputs.skip != 'true'
+      shell: bash
+      run: |
+        BUILD_DIR="${{ github.workspace }}/${{ matrix.build_dir }}"
+        echo "Validating build dir: ${BUILD_DIR}"
+        # On Windows with bash, ensure path is accessible
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          # Convert to native path if cygpath is available
+          if command -v cygpath >/dev/null 2>&1; then
+            WIN_BUILD_DIR="$(cygpath -w "${BUILD_DIR}")"
+            echo "Converted build dir to Windows form: ${WIN_BUILD_DIR}"
+          fi
+        fi
+        bash scripts/validate-builds.sh ${{ matrix.build_type }} "${BUILD_DIR}"
+
+    - name: Extract plugin metadata
+      if: steps.should_run.outputs.skip != 'true'
+      id: plugin_meta
+      shell: bash
+      run: |
+        METADATA_FILE="${{ github.workspace }}/${{ matrix.build_dir }}/plugin_metadata.sh"
+        if [ -f "${METADATA_FILE}" ]; then
+          source "${METADATA_FILE}"
+          echo "target_name=$PROJECT_NAME_TARGET" >> $GITHUB_OUTPUT
+          echo "Plugin metadata: $PROJECT_NAME_PRODUCT v$PROJECT_VERSION"
+        else
+          echo "::error::plugin_metadata.sh not found at ${METADATA_FILE}"
+          ls -la "${{ github.workspace }}/${{ matrix.build_dir }}" || true
+          exit 1
+        fi
+
+    - name: Upload build artefacts
+      if: steps.should_run.outputs.skip != 'true' && matrix.build_type == 'Release'
+      uses: actions/upload-artifact@v5
+      with:
+        name: ${{ steps.plugin_meta.outputs.target_name }}-${{ matrix.os }}
+        path: ${{ github.workspace }}/${{ matrix.build_dir }}/${{ steps.plugin_meta.outputs.target_name }}_artefacts/Release/
+        retention-days: 30
+        compression-level: 6
